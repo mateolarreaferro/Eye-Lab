@@ -1,14 +1,20 @@
-// Eye Lab Overlay: applies the Eye Lab vision filters to the whole Mac screen.
+// Eye Lab (the app bundle is still "Eye Lab Overlay"): applies the Eye Lab vision
+// filters to the whole Mac screen.
 //
 // Captures every display with ScreenCaptureKit (excluding this app's own windows),
 // filters each frame on the GPU with Metal, and shows the result in a borderless,
 // click-through, always-on-top window. Other apps keep working normally underneath.
 //
-// Controlled by Eye Lab through a small JSON state file ({"mode": 1, "lod": 3.0, "gain": 1.6, "keep": 0, "mix": 1}),
-// and from its own menu bar icon. Minutes with the filter on are written to
-// overlay_time.json next to the state file so they count toward the daily goal.
-//
-// Usage: EyeLabOverlay --state <path/to/overlay.json>
+// Three ways to drive it, all through the same settings
+// ({"mode": 1, "lod": 3.0, "gain": 1.6, "keep": 0, "mix": 1}):
+//  - Opened by hand: a control window (Controls.swift) with the filter picker and
+//    sliders, plus the eye in the menu bar. No filter just switches the filter off.
+//  - From the website: the eyelab-overlay:// link launches it and a local server
+//    takes changes. No window; switching the filter off quits.
+//  - From the old desktop app: --state <path/to/overlay.json>, a JSON file both
+//    sides read and write. No window; mode 0 quits.
+// Minutes with a filter on are written to overlay_time.json next to the state file
+// so they count toward the daily goal.
 
 import AppKit
 import CoreMedia
@@ -256,7 +262,7 @@ final class DisplayOverlay: NSObject, SCStreamOutput, SCStreamDelegate {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var gpu: GPU!
     var overlays: [DisplayOverlay] = []
     var statusItem: NSStatusItem!
@@ -267,6 +273,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var secondsUnsaved = 0.0
     var server: LocalServer?
 
+    /// What the control window shows (Controls.swift).
+    let model = ControlsModel()
+    var controlsWindow: NSWindow?
+    /// True once the control window has been opened. Until then the app is a
+    /// silent helper for the website or the old desktop app, and switching the
+    /// filter off quits it. With the window in use, off just means off.
+    var controlsShown = false
+    var fromDesktopApp = false
+    var noCapture = false
+    var starting = false
+    var launched = false
+    var pendingURLs: [URL] = []
+
     func applicationDidFinishLaunching(_ note: Notification) {
         let args = CommandLine.arguments
         if args.contains("--selftest") {
@@ -275,99 +294,226 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             print(ok ? "selftest: GPU pipeline OK, screen capture permission: \(CGPreflightScreenCaptureAccess())" : "selftest: GPU pipeline FAILED")
             exit(ok ? 0 : 1)
         }
-        let fromDesktopApp: Bool
+        // --no-capture (development): run the window, menu and local server without
+        // capturing, so everything can be tested without a screen-recording prompt.
+        noCapture = args.contains("--no-capture")
         if let i = args.firstIndex(of: "--state"), i + 1 < args.count {
             statePath = URL(fileURLWithPath: args[i + 1])
             fromDesktopApp = true
         } else {
-            // Launched by the website (eyelab-overlay:// link) or by hand: keep our own state.
+            // Opened by hand or by the website (eyelab-overlay:// link): keep our own state.
             let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("Eye Lab Overlay")
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             statePath = dir.appendingPathComponent("overlay.json")
-            fromDesktopApp = false
         }
         timePath = statePath.deletingLastPathComponent().appendingPathComponent("overlay_time.json")
-        if !fromDesktopApp {
-            // The file may still say "off" from last time; the link or the page sets the real mode next.
-            var s = (try? Data(contentsOf: statePath)).flatMap { try? JSONDecoder().decode(FilterSettings.self, from: $0) } ?? FilterSettings()
-            if s.mode == 0 { s.mode = 1 }
-            writeState(s, menu: false)
-        }
-        readState()
+        readState(sync: false)
         server = LocalServer(app: self)
         server?.start()
 
         guard let g = GPU() else { fail("This Mac's graphics card couldn't be set up."); return }
         gpu = g
         setupStatusItem()
+        setupMainMenu()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
-        // --no-capture (development): run the menu and local server without capturing,
-        // so the website link can be tested without a screen-recording prompt.
-        if !args.contains("--no-capture") { Task { await self.startCapture() } }
+        launched = true
+
+        // Development: --snapshot <png> draws the control window into a file and exits;
+        // --mode <n> picks the filter it shows.
+        if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+            var s = settings.get()
+            if let m = args.firstIndex(of: "--mode"), m + 1 < args.count { s.mode = Int(args[m + 1]) ?? 0 }
+            noCapture = true
+            showControls()
+            writeState(s)
+            syncCapture()
+            if args.contains("--needs-permission") { model.capture = .needsPermission }
+            let path = args[i + 1]
+            // --then-mode <n> switches filter first, to check the window resizes with its content.
+            if let t = args.firstIndex(of: "--then-mode"), t + 1 < args.count, let n = Int(args[t + 1]) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.setMode(n) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.snapshot(to: path) }
+            return
+        }
+
+        if fromDesktopApp {
+            syncCapture()
+            return
+        }
+        let links = pendingURLs
+        pendingURLs = []
+        if !links.isEmpty {
+            application(NSApp, open: links)
+            return
+        }
+        // A link that launched us may arrive a moment after launch; give it that
+        // moment before deciding this was a plain double-click.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            guard !self.openedByLink else { return }
+            // Opened by hand: show the controls and start with no filter.
+            var s = settings.get()
+            s.mode = 0
+            self.showControls()
+            self.writeState(s)
+            self.syncCapture()
+        }
     }
 
+    var openedByLink = false
+
+    // MARK: Capture
+
+    /// Brings capture in line with the current mode: on for a filter, off for none.
+    func syncCapture() {
+        let on = settings.get().mode != 0
+        if !on {
+            if !controlsShown { quit(); return }
+            stopCapture()
+        } else if noCapture {
+            model.capture = .on
+        } else if overlays.isEmpty && !starting {
+            starting = true
+            model.capture = .starting
+            Task { @MainActor in await self.startCapture() }
+        }
+        updateWindowLevel()
+    }
+
+    @MainActor
     func startCapture() async {
+        defer { starting = false }
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         } catch {
-            await MainActor.run { self.askForPermission() }
+            needsPermission()
             return
         }
         let me = content.applications.first { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        var started: [DisplayOverlay] = []
         for (i, screen) in NSScreen.screens.enumerated() {
             guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
                   let display = content.displays.first(where: { $0.displayID == id }) else { continue }
-            nonisolated(unsafe) let scr = screen
-            let overlay = await MainActor.run { DisplayOverlay(gpu: gpu, screen: scr, index: i) }
+            let overlay = DisplayOverlay(gpu: gpu, screen: screen, index: i)
             do {
                 try await overlay.start(display: display, excluding: me)
-                overlays.append(overlay)
+                started.append(overlay)
             } catch {
                 NSLog("EyeLabOverlay: capture failed on display \(id): \(error)")
             }
         }
-        if overlays.isEmpty {
-            await MainActor.run { self.askForPermission() }
+        if started.isEmpty {
+            needsPermission()
+            return
         }
+        overlays = started
+        model.capture = .on
+        // The filter may have been switched off while capture was starting.
+        if settings.get().mode == 0 { stopCapture() }
+        updateWindowLevel()
     }
 
-    func askForPermission() {
+    func stopCapture() {
+        overlays.forEach { $0.stop() }
+        overlays = []
+        model.capture = .off
+        updateWindowLevel()
+    }
+
+    /// macOS hasn't allowed screen recording: say so in the control window.
+    func needsPermission() {
         CGRequestScreenCaptureAccess()
-        let alert = NSAlert()
-        alert.messageText = "Eye Lab needs screen recording permission"
-        alert.informativeText = "To filter your whole screen, turn on \"Eye Lab Overlay\" in System Settings › Privacy & Security › Screen & System Audio Recording, then switch the whole-screen filter on again.\n\nIf it already looks switched on, the app was updated since you allowed it: select it, remove it with the − button, and switch the filter on again to re-allow it."
-        alert.addButton(withTitle: "Open System Settings")
-        alert.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn,
-           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+        model.capture = .needsPermission
+        showControls()
+        updateWindowLevel()
+    }
+
+    func openPermissionSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
-        NSApp.terminate(nil)
     }
 
     func fail(_ message: String) {
         let alert = NSAlert()
-        alert.messageText = "Eye Lab Overlay can't start"
+        alert.messageText = "Eye Lab can't start"
         alert.informativeText = message
         alert.runModal()
         NSApp.terminate(nil)
     }
 
-    // State file: Eye Lab writes it; the menu bar writes it too, so both stay in sync.
-    func readState() {
+    // MARK: Control window
+
+    func showControls() {
+        controlsShown = true
+        if controlsWindow == nil {
+            let w = makeControlsWindow(model: model, app: self)
+            w.delegate = self
+            w.isReleasedWhenClosed = false
+            w.center()
+            controlsWindow = w
+        }
+        model.settings = settings.get()
+        NSApp.setActivationPolicy(.regular)
+        updateWindowLevel()
+        controlsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        rebuildMenu()
+    }
+
+    /// The overlay covers every window and never captures this app, so while a
+    /// filter is on the controls float above it: always visible, never filtered.
+    func updateWindowLevel() {
+        guard let w = controlsWindow else { return }
+        w.level = overlays.isEmpty ? .normal : NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+    }
+
+    /// Closing the controls with a filter on leaves the filter running (the eye
+    /// in the menu bar brings them back); with no filter on there is nothing
+    /// left to do, so the app quits.
+    func windowWillClose(_ note: Notification) {
+        if settings.get().mode == 0 || overlays.isEmpty && !noCapture {
+            DispatchQueue.main.async { self.quit() }
+        } else {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showControls()
+        return false
+    }
+
+    func snapshot(to path: String) {
+        guard let view = controlsWindow?.contentView,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        exit(0)
+    }
+
+    // MARK: State
+
+    // State file: the old desktop app writes it; this app writes it too, so both stay in sync.
+    func readState(sync: Bool = true) {
         guard let data = try? Data(contentsOf: statePath), data != lastStateData else { return }
         lastStateData = data
         if let s = try? JSONDecoder().decode(FilterSettings.self, from: data) {
             settings.set(s)
-            if s.mode == 0 { quit() }
+            model.settings = s
+            if sync {
+                rebuildMenu()
+                syncCapture()
+            }
         }
     }
 
     func writeState(_ s: FilterSettings, menu: Bool = true) {
         settings.set(s)
+        model.settings = s
+        if s.mode != 0 { UserDefaults.standard.set(s.lod, forKey: lodKey(s.mode)) }
         if let data = try? JSONEncoder().encode(s) {
             try? data.write(to: statePath)
             lastStateData = data
@@ -375,10 +521,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if menu { rebuildMenu() }
     }
 
-    /// Settings from the website, through the eyelab-overlay:// link or the local server.
+    /// New settings from the control window, the menu bar, the website or the link.
     func apply(_ s: FilterSettings) {
         writeState(s)
-        if s.mode == 0 { quit() }
+        syncCapture()
+    }
+
+    /// High-pass and low-pass each remember their own cutoff, as on the website.
+    func lodKey(_ mode: Int) -> String { mode == 2 ? "lpLod" : "hpLod" }
+
+    func setMode(_ mode: Int) {
+        var s = settings.get()
+        guard s.mode != mode else { return }
+        s.mode = mode
+        if mode != 0, let lod = UserDefaults.standard.object(forKey: lodKey(mode)) as? Double { s.lod = lod }
+        apply(s)
+    }
+
+    func resetSliders() {
+        var s = settings.get()
+        let d = FilterSettings()
+        s.lod = d.lod
+        s.gain = nil
+        s.keep = nil
+        s.mix = nil
+        UserDefaults.standard.removeObject(forKey: "hpLod")
+        UserDefaults.standard.removeObject(forKey: "lpLod")
+        apply(s)
     }
 
     /// Filter seconds per day, including what hasn't been flushed yet.
@@ -391,7 +560,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // eyelab-overlay://on?mode=1&lod=3&gain=1.6&keep=0&mix=1 and eyelab-overlay://off
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls where url.scheme == "eyelab-overlay" {
+        let links = urls.filter { $0.scheme == "eyelab-overlay" }
+        guard !links.isEmpty else { return }
+        openedByLink = true
+        // A link that launches the app can arrive before launch has finished.
+        guard launched else { pendingURLs += links; return }
+        for url in links {
             var s = settings.get()
             if url.host == "off" {
                 s.mode = 0
@@ -411,11 +585,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func tick() {
         readState()
-        secondsUnsaved += 0.5
+        // Only time with a filter actually on the screen counts toward the daily goal.
+        if settings.get().mode != 0 && !overlays.isEmpty { secondsUnsaved += 0.5 }
         if secondsUnsaved >= 5 { flushTime() }
     }
 
     func flushTime() {
+        guard secondsUnsaved > 0 else { return }
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd"
         fmt.locale = Locale(identifier: "en_US_POSIX")
@@ -428,18 +604,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let data = try? JSONEncoder().encode(dict) { try? data.write(to: timePath) }
     }
 
-    // Menu bar icon for switching filters without opening Eye Lab.
+    // MARK: Menus
+
+    // Menu bar icon: switch filters or bring the controls back.
     func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "eye.circle.fill", accessibilityDescription: "Eye Lab filter")
         rebuildMenu()
     }
 
+    /// The app menu, so Command-Q, Command-W and Command-M work while the controls are open.
+    func setupMainMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Hide Eye Lab", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "Quit Eye Lab", action: #selector(quitFromMenu), keyEquivalent: "q")
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        main.addItem(windowItem)
+        NSApp.mainMenu = main
+    }
+
     func rebuildMenu() {
+        guard statusItem != nil else { return }
         let menu = NSMenu()
-        let header = NSMenuItem(title: "Eye Lab: whole-screen filter", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
+        let show = NSMenuItem(title: "Show controls", action: #selector(showControlsFromMenu), keyEquivalent: "")
+        show.target = self
+        menu.addItem(show)
         menu.addItem(.separator())
         let current = settings.get()
         for m in 1..<modeNames.count {
@@ -449,48 +649,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.state = current.mode == m ? .on : .off
             menu.addItem(item)
         }
-        menu.addItem(.separator())
-        let finer = NSMenuItem(title: "Finer detail", action: #selector(finer), keyEquivalent: "")
-        finer.target = self
-        menu.addItem(finer)
-        let coarser = NSMenuItem(title: "Coarser detail", action: #selector(coarser), keyEquivalent: "")
-        coarser.target = self
-        menu.addItem(coarser)
-        menu.addItem(.separator())
-        let off = NSMenuItem(title: "Turn off", action: #selector(turnOff), keyEquivalent: "q")
+        let off = NSMenuItem(title: "No filter", action: #selector(turnOff), keyEquivalent: "")
         off.target = self
+        off.state = current.mode == 0 ? .on : .off
         menu.addItem(off)
+        menu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "Quit Eye Lab", action: #selector(quitFromMenu), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
         statusItem.menu = menu
     }
 
-    @objc func pickMode(_ sender: NSMenuItem) {
-        var s = settings.get()
-        s.mode = sender.tag
-        writeState(s)
-    }
+    @objc func showControlsFromMenu() { showControls() }
 
-    @objc func finer() {
-        var s = settings.get()
-        s.lod = max(0.5, s.lod - 0.5)
-        writeState(s)
-    }
+    @objc func pickMode(_ sender: NSMenuItem) { setMode(sender.tag) }
 
-    @objc func coarser() {
-        var s = settings.get()
-        s.lod = min(7.0, s.lod + 0.5)
-        writeState(s)
-    }
+    @objc func turnOff() { setMode(0) }
 
-    @objc func turnOff() {
-        var s = settings.get()
-        s.mode = 0
-        writeState(s)
-        quit()
-    }
+    @objc func quitFromMenu() { quit() }
 
     func quit() {
         flushTime()
         overlays.forEach { $0.stop() }
+        overlays = []
+        // Leave "off" behind so the website and the next launch see no filter.
+        if !fromDesktopApp, statePath != nil {
+            var s = settings.get()
+            s.mode = 0
+            writeState(s, menu: false)
+        }
         NSApp.terminate(nil)
     }
 
@@ -507,7 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// rebound DNS name can't reach it), and only grants CORS to the Eye Lab site and
 /// local development origins.
 ///   GET  /status  {"running", "version", "permission", "state", "seconds"}
-///   POST /state   {"mode", "lod", "gain", "keep", "mix"}  (mode 0 turns off and quits)
+///   POST /state   {"mode", "lod", "gain", "keep", "mix"}  (mode 0 turns the filter off; quits unless the control window is in use)
 final class LocalServer {
     static let port: UInt16 = 47823
     weak var app: AppDelegate?
@@ -592,7 +779,7 @@ final class LocalServer {
                 let s = settings.get()
                 let reply: [String: Any] = [
                     "running": true,
-                    "version": 2,
+                    "version": 3,
                     "permission": CGPreflightScreenCaptureAccess(),
                     "state": ["mode": s.mode, "lod": s.lod, "gain": s.gain ?? 1.6, "keep": s.keep ?? 0, "mix": s.mix ?? 1],
                     "seconds": app.loggedSeconds(),
@@ -608,6 +795,9 @@ final class LocalServer {
             var clean = s
             clean.mode = max(0, min(2, s.mode))
             clean.lod = max(0.5, min(7, s.lod))
+            clean.gain = s.gain.map { max(0.5, min(4, $0)) }
+            clean.keep = s.keep.map { max(0, min(1, $0)) }
+            clean.mix = s.mix.map { max(0, min(1, $0)) }
             send(c, 200, "{\"ok\":true}", origin: origin)
             // Apply after the reply is on its way: mode 0 quits the app.
             queue.asyncAfter(deadline: .now() + 0.05) {

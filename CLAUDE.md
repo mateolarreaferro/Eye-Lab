@@ -5,7 +5,7 @@ Vision games, tests and spatial-frequency filters for the Sinha lab. Repo: githu
 | Folder | What it is |
 |---|---|
 | `web/` | **The app.** React + Vite + Tailwind v4 + Motion, served at mateolarreaferro.com/eyelab. |
-| `overlay/` | Eye Lab Overlay.app: Swift helper that filters the whole Mac screen (ScreenCaptureKit + Metal). |
+| `overlay/` | Eye Lab Overlay.app: the simple Mac app. Filters the whole screen (ScreenCaptureKit + Metal) with a control window for the filter and its sliders; also the website's whole-screen helper. |
 | `iris-server/` | Vercel function holding Iris's prompt and tools; calls Claude. |
 | `eye_lab/` | The original Godot desktop app, superseded by `web/`. Before touching it or `build_all.sh`, read `docs/godot-desktop.md`. |
 | `contrib/vision_quest_vr/` | Samiksha Singh's separate VR project; never built or shipped with Eye Lab. |
@@ -70,11 +70,24 @@ bars, flat saturated blocks, soft tinted cards. **Navigation comes first**: ever
 Home, every control is labelled, and each call to action appears once. Sounds (`lib/sfx.ts`) are short
 synthesised sine ticks; **never noise** (the user hated it).
 
-## Whole-screen helper (`overlay/`)
+## Desktop app and whole-screen helper (`overlay/`)
 
+- One app, two roles (2026-12-29). **Opened by hand** it shows the control window (`Controls.swift`,
+  SwiftUI): No filter / High-pass / Low-pass, then Cutoff, Contrast boost, Coarse shapes kept or
+  Strength, same wording and limits as Settings > Filters on the web, in the web look (bundled Figtree,
+  Prakash logo, tokens copied into `Look`). "No filter" stops capture but keeps the app open; closing
+  the window with a filter on leaves it running behind the menu-bar eye, with none on it quits.
+  **Launched by the website link or with `--state`** it has no window and mode 0 quits, as before.
+  `main.swift` holds capture, state, server and menus.
+- The overlay window covers everything and never captures this app, so while a filter is on the
+  control window is raised above it (`updateWindowLevel`): visible and unfiltered, like web chrome.
+- Cutoff is labelled in c/deg from the screen's real size (`CGDisplayScreenSize`) and the distance
+  stepper; no card calibration on desktop. High-pass and low-pass remember separate cutoffs (UserDefaults).
+- Check the window without a screen: `EyeLabOverlay --snapshot out.png --mode 1` (also
+  `--then-mode n`, `--needs-permission`) draws it to a PNG and exits.
 - The page reaches the helper two ways (`web/src/lib/helper.ts`): the `eyelab-overlay://on?mode=..`
   link launches it, then a local server on `127.0.0.1:47823` answers `GET /status` and `POST /state`
-  (`{mode, lod, gain, keep, mix}`, mode 0 quits). The server is bound to loopback, rejects other Host
+  (`{mode, lod, gain, keep, mix}`, mode 0 turns the filter off, and quits unless the control window is in use). The server is bound to loopback, rejects other Host
   headers (DNS rebinding) and grants CORS only to mateolarreaferro.com and http://localhost origins.
 - Newer Chrome asks visitors for local-network access on the first 127.0.0.1 request, so the page
   contacts the helper only after someone turns Whole screen on (remembered in localStorage).

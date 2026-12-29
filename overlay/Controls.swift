@@ -416,7 +416,10 @@ func makeControlsWindow(model: ControlsModel, app: AppDelegate) -> NSWindow {
     w.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
     w.titlebarAppearsTransparent = true
     w.titleVisibility = .hidden
-    w.isMovableByWindowBackground = true
+    // Not movable by its background: on macOS 15 that made dragging a slider move
+    // the whole window instead (reported from Project Prakash, 2026-12-29). The
+    // strip at the top, where the title bar is, still drags it.
+    w.isMovableByWindowBackground = false
     w.backgroundColor = .white
     w.appearance = NSAppearance(named: .aqua)   // one light theme, like the website
     w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]

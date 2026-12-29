@@ -21,8 +21,13 @@ Newest entry first. Read with `git log` at session start.
   logged filter time and the user moved the sliders. Not verified by me: that the control window
   floats above the overlay unfiltered (no screenshot access), and multi-display.
 
+- v3.0.1 (2026-12-29): Project Prakash, on macOS 15 Sequoia, reported that dragging a slider moved
+  the whole window. Cause: `isMovableByWindowBackground`, which on 15 wins over the SwiftUI drag
+  (it did not on the user's newer macOS). Now off; the title bar strip still moves the window.
+  Not verified on Sequoia: no such machine here.
+
 ## What is next
-1. Project Prakash installs v3.0.0 from the release link; watch for feedback.
+1. Project Prakash installs v3.0.1 (was v3.0.0) from the release link; watch for feedback.
 2. No Developer ID on this Mac (only Apple Development), so the app is not notarized: first open needs Open Anyway.
 3. Open question for the user: rename the bundle to plain "Eye Lab"? It would change the download
    link the website uses and the name in System Settings, so it was left as "Eye Lab Overlay".
